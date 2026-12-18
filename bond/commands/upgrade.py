@@ -1,6 +1,7 @@
 import json
 import sys
 import time
+from urllib.parse import urlparse
 
 import requests
 
@@ -17,14 +18,98 @@ def get_branch_string(branch, target):
         return branch.replace("/", "-")
 
 
-def get_s3_version(target, branch, depth=0):
-    url = f"https://s3.amazonaws.com/bond-updates/v2/{target}/{branch}/versions_internal.json"
+RELEASE_CHANNELS = ("alpha", "beta", "master", "trunk")
+BUCKET = "bond-updates"
+PRESIGN_EXPIRY_S = 3600
+
+
+def is_release_channel(branch, target):
+    """`branch` is the feed directory from get_branch_string()."""
+    return branch == "trunk" or branch in (f"{c}-{target}" for c in RELEASE_CHANNELS)
+
+
+def get_public_version(target, branch):
+    """Latest build of a release channel, from the anonymous public feed."""
+    url = f"https://s3.amazonaws.com/{BUCKET}/v2/{target}/{branch}/versions_internal.json"
     rsp = requests.get(url)
     if rsp.status_code != 200:
         raise SystemExit(
             f"Failed to find an upgrade for target {target} on branch {branch}"
         )
-    return json.loads(rsp.content)["versions"][depth]
+    return json.loads(rsp.content)["versions"][0]
+
+
+def _s3_client():
+    try:
+        import boto3
+        from botocore.config import Config
+    except ImportError:
+        raise SystemExit(
+            "Installing a development-branch build needs boto3 and Bond AWS "
+            "credentials: pip install boto3"
+        )
+    return boto3.client(
+        "s3", region_name="us-east-1", config=Config(signature_version="s3v4")
+    )
+
+
+def get_private_version(target, branch):
+    """Latest build of a development branch, read with the caller's AWS
+    credentials. Firmware history is no longer publicly listed, so the image
+    is handed to the device as a presigned URL rather than a public path."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    s3 = _s3_client()
+    prefix = f"v2/{target}/{branch}"
+    feed = None
+    try:
+        for name in ("versions_archive.json", "versions_internal.json"):
+            try:
+                obj = s3.get_object(Bucket=BUCKET, Key=f"{prefix}/{name}")
+            except ClientError as e:
+                if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+                    continue
+                raise
+            feed = json.loads(obj["Body"].read())
+            break
+    except (BotoCoreError, ClientError) as e:
+        raise SystemExit(
+            f"Could not read s3://{BUCKET}/{prefix}/ with your AWS credentials: {e}"
+        )
+    if not feed or not feed.get("versions"):
+        raise SystemExit(
+            f"Failed to find an upgrade for target {target} on branch {branch}"
+        )
+    version_obj = feed["versions"][0]
+    key = version_obj["path"].lstrip("/")
+    if key.startswith(f"{BUCKET}/"):
+        key = key[len(BUCKET) + 1:]
+    try:
+        url = s3.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": BUCKET, "Key": key},
+            ExpiresIn=PRESIGN_EXPIRY_S,
+        )
+    except (BotoCoreError, ClientError) as e:
+        raise SystemExit(f"Could not presign s3://{BUCKET}/{key}: {e}")
+    return with_presigned_url(version_obj, url)
+
+
+def with_presigned_url(version_obj, url):
+    """Point a feed entry at a presigned URL. The device sends `path` verbatim
+    as the request target and `host` as the Host header, and SigV4 signs the
+    host, so both must come from the presigned URL itself."""
+    parsed = urlparse(url)
+    version_obj = dict(version_obj)
+    version_obj["host"] = parsed.hostname
+    version_obj["path"] = f"{parsed.path}?{parsed.query}"
+    return version_obj
+
+
+def get_s3_version(target, branch):
+    if is_release_channel(branch, target):
+        return get_public_version(target, branch)
+    return get_private_version(target, branch)
 
 
 def do_upgrade(bondid, version_obj):  # noqa: C901
@@ -83,16 +168,12 @@ class UpgradeCommand(object):
         "branch": {
             "help": "The branch. Release branches are 'trunk', 'alpha', 'beta', and 'master'. "
             "'master' is the version distributed by the mobile apps in the app stores, "
-            "'alpha' and 'trunk' are for internal development use, and may be unstable."
+            "'alpha' and 'trunk' are for internal development use, and may be unstable. "
+            "Any other branch installs its latest build and needs boto3 and Bond AWS credentials."
         },
         "--target": {
             "help": "override detected target. WARNING: changing targets usually causes "
             "devices to malfunction and may brick them."
-        },
-        "--age": {
-            "help": "number of releases to go back to. 0 is the latest version, 1 is the one before that and so on.",
-            "type": int,
-            "default": 0,
         },
         "--force": {
             "help": "force upgrade with no input from user",
@@ -138,7 +219,7 @@ class UpgradeCommand(object):
         branch = get_branch_string(args.branch, target)
         print(f"Selected Branch: \t{branch}")
         print(f"Current Version: \t{current_ver}")
-        version_obj = get_s3_version(target, branch, args.age)
+        version_obj = get_s3_version(target, branch)
         new_ver = version_obj["version"]
         print(f"Installing Version: \t{new_ver}")
         if new_ver == current_ver:
