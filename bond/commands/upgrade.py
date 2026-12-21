@@ -17,14 +17,14 @@ def get_branch_string(branch, target):
         return branch.replace("/", "-")
 
 
-def get_s3_version(target, branch, depth=0):
+def get_s3_version(target, branch):
     url = f"https://s3.amazonaws.com/bond-updates/v2/{target}/{branch}/versions_internal.json"
     rsp = requests.get(url)
     if rsp.status_code != 200:
         raise SystemExit(
             f"Failed to find an upgrade for target {target} on branch {branch}"
         )
-    return json.loads(rsp.content)["versions"][depth]
+    return json.loads(rsp.content)["versions"][0]
 
 
 def do_upgrade(bondid, version_obj):  # noqa: C901
@@ -89,11 +89,6 @@ class UpgradeCommand(object):
             "help": "override detected target. WARNING: changing targets usually causes "
             "devices to malfunction and may brick them."
         },
-        "--age": {
-            "help": "number of releases to go back to. 0 is the latest version, 1 is the one before that and so on.",
-            "type": int,
-            "default": 0,
-        },
         "--force": {
             "help": "force upgrade with no input from user",
             "action": "store_true",
@@ -138,7 +133,7 @@ class UpgradeCommand(object):
         branch = get_branch_string(args.branch, target)
         print(f"Selected Branch: \t{branch}")
         print(f"Current Version: \t{current_ver}")
-        version_obj = get_s3_version(target, branch, args.age)
+        version_obj = get_s3_version(target, branch)
         new_ver = version_obj["version"]
         print(f"Installing Version: \t{new_ver}")
         if new_ver == current_ver:
